@@ -5,7 +5,8 @@ pub const I2S_SLAVE: bool = true; // XVF3800 drives BCLK/WS
 pub const I2S_BITS: u32 = 32; // v1.0.9 I2S image uses 32-bit slots
 pub const I2S_CHANNEL: usize = 0; // 0 = ASR lane routed at boot, 1 = default R ASR lane
 
-pub const SILENCE_TIMEOUT_MS: u64 = 2_000;
+/// Silence that closes an open recording. One meeting is one session.
+pub const SILENCE_TIMEOUT_MS: u64 = 60_000;
 /// Speech required inside the rolling window before a segment starts.
 /// Pre-roll keeps the audio before the trigger point.
 pub const MIN_SPEECH_MS: u32 = 600;
@@ -24,7 +25,6 @@ pub const SPEECH_ZCR_WINDOW_MS: f32 = 200.0;
 /// Keep the ring blue this long after the last speech block inside an open
 /// segment, then turn it off.
 pub const RING_SPEECH_HOLD_MS: u32 = 400;
-pub const SEGMENT_MS: u64 = 1_800_000;
 pub const QUEUE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Test mode: record exactly once from boot, for ONE_SHOT_MS, then stop.

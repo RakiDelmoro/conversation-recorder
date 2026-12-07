@@ -1,5 +1,5 @@
-//! Adaptive recorder: speech-triggered, silence-ended utterances with a
-//! hard 30 min cap for continuous speech.
+//! Adaptive recorder: speech-triggered, silence-ended utterances. A session
+//! spans the whole meeting; there is no duration cap.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -244,8 +244,6 @@ impl Recorder {
                 if shared.push_start(self.session_id, start_ms) {
                     self.state = State::Active;
                     self.total_samples = 0;
-                    let pre_roll_ms = self.pre_roll_len as u64 * 1000 / SAMPLE_RATE;
-                    self.window_start_ms = now_ms.saturating_sub(pre_roll_ms);
                     self.silence_run_ms = 0;
                     self.ring_silence_ms = 0;
                     self.active_speech_ms = 0;
@@ -307,16 +305,10 @@ impl Recorder {
             }
         }
 
-        if matches!(self.state, State::Active) {
-            if self.silence_run_ms as u64 >= config::SILENCE_TIMEOUT_MS {
-                self.recorder_end(0, shared);
-            } else if now_ms.saturating_sub(self.window_start_ms) >= config::SEGMENT_MS {
-                if self.emit_open {
-                    self.rotate_segment(now_ms, shared);
-                } else {
-                    self.recorder_end(2, shared);
-                }
-            }
+        if matches!(self.state, State::Active)
+            && self.silence_run_ms as u64 >= config::SILENCE_TIMEOUT_MS
+        {
+            self.recorder_end(0, shared);
         }
 
         self.input_samples += pcm.len() as u64;
@@ -601,59 +593,6 @@ impl Recorder {
             self.queue_failed = true;
             false
         }
-    }
-
-    fn rotate_segment(&mut self, now_ms: u64, shared: &SharedQueue) {
-        if !matches!(self.state, State::Active) {
-            return;
-        }
-        if !self.flush_pending(shared) {
-            self.recorder_end(1, shared);
-            return;
-        }
-
-        let old_id = self.session_id;
-        let old_total = self.total_samples;
-        if !shared.push_end(old_id, old_total, 2) {
-            error!("recorder: cannot queue segment end");
-            self.state = State::Idle;
-            self.publish_led();
-            self.cooldown_until_ms = now_ms as i64 + 1000;
-            self.clear_pre_roll();
-            return;
-        }
-
-        let mut id = unsafe { esp_idf_svc::sys::esp_random() };
-        if id == 0 {
-            id = 1;
-        }
-        let start_ms = (unsafe { esp_idf_svc::sys::esp_timer_get_time() } / 1000) as u32;
-        if shared.push_start(id, start_ms) {
-            self.session_id = id;
-            self.total_samples = 0;
-            self.window_start_ms = now_ms;
-            self.pending_len = 0;
-            self.emit_open = true;
-            self.queue_failed = false;
-            self.ring_silence_ms = 0;
-            self.publish_led();
-            info!(
-                "recorder: segment 0x{:08x} ended at {} samples; next 0x{:08x}",
-                old_id, old_total, self.session_id
-            );
-            return;
-        }
-
-        error!("recorder: cannot queue next segment start");
-        self.state = State::Idle;
-        self.pending_len = 0;
-        self.queue_failed = false;
-        self.emit_open = false;
-        self.silence_run_ms = 0;
-        self.ring_silence_ms = 0;
-        self.cooldown_until_ms = now_ms as i64 + 1000;
-        self.publish_led();
-        self.clear_pre_roll();
     }
 
     fn recorder_end(&mut self, mut reason: u8, shared: &SharedQueue) {
