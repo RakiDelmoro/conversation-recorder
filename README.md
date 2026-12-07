@@ -59,11 +59,12 @@ Data path:
 - ESP32-S3 Rust toolchain (`espup`, `esp` toolchain).
 - ESP-IDF v5.4, activated in the environment.
 - `ldproxy` for linking.
-- `espflash` for flashing.
+- `espflash` for flashing. On Windows hosts see [Flashing from WSL](#flashing-from-wsl-windows-hosts);
+  the unsigned Windows build is blocked by Smart App Control.
 - Python 3.10+ if running ESP-IDF tooling that requires it.
 
-The development container builds only; flashing is performed from a machine
-with access to the device's USB port.
+The development container builds only. It has no USB subsystem, so flashing
+runs from a WSL shell or the Windows host instead — see [Flash](#flash).
 
 ## Build
 
@@ -139,22 +140,103 @@ All build-time settings live in `src/config.rs`.
 
 ## Flash
 
-Disconnect any serial monitor that holds the USB CDC port.
+Three regions go on the device: the application (plus bootloader) at `0x10000`,
+the VADNet model blob at `0x400000`, and the custom partition table at `0x8000`.
 
-The VADNet build uses a custom partition table and a model partition.
-`espflash flash` writes its own default partition table at `0x8000`, so write
-the custom table **last**:
+`espflash flash` writes its own default partition table at `0x8000`, and that
+table has no `model` entry. So the model bytes and the custom table have to be
+written **after** the app. Running the three commands in this order is the whole
+procedure:
 
 ```sh
-espflash flash --monitor --chip esp32s3 \
+espflash flash --chip esp32s3 \
   target/xtensa-esp32s3-espidf/release/conversation-recorder
 espflash write-bin 0x400000 firmware-assets/srmodels.bin --chip esp32s3
 espflash write-bin 0x8000 firmware-assets/partition-table.bin --chip esp32s3
 ```
 
+Add `--monitor` to the first command to see the boot log; the two `write-bin`
+commands must not hold the port. Only the app region changes between firmware
+revisions, so for a plain firmware update the first command alone is enough —
+unless the device has never had the model and table written.
+
 The table defines `factory` at `0x10000` (4 MB) and `model` at `0x400000`
 (3 MB). `firmware-assets/` ships the matching `srmodels.bin`
 (`CONFIG_SR_VADN_VADNET1_MEDIUM=y`) and partition table.
+
+### Flashing from WSL (Windows hosts)
+
+espflash's Windows builds are not code-signed. On Windows 11 with Smart App
+Control enforcing (`HKLM:\SYSTEM\CurrentControlSet\Control\CI\Policy`,
+`VerifiedAndReputablePolicyState = 1`) the unsigned `espflash.exe` is blocked by
+the kernel and every subcommand fails with "An Application Control policy has
+blocked this file". Smart App Control has no per-application override, and
+`Unblock-File` does not apply to it. The WSL route avoids the policy entirely.
+
+1. Share the device with WSL. From **Windows PowerShell**:
+
+   ```powershell
+   usbipd list                        # find the XIAO; it shows as 303a:1001
+   usbipd bind --busid <id>           # once per device; needs admin
+   usbipd attach --wsl --busid <id>
+   ```
+
+   A device already listed as `Shared` has been bound and only needs `attach`.
+
+2. Install espflash in WSL. The devcontainer's `~/.cargo/bin/espflash` is on the
+   container's own filesystem and is not visible from a WSL shell, so use the
+   prebuilt Linux binary:
+
+   ```sh
+   cd ~
+   curl -LO https://github.com/esp-rs/espflash/releases/download/v4.7.0/espflash-x86_64-unknown-linux-gnu.zip
+   python3 -m zipfile -e espflash-x86_64-unknown-linux-gnu.zip .
+   chmod +x espflash
+   ./espflash --version
+   ```
+
+   `python3 -m zipfile -e` avoids needing `unzip`; it does not preserve the
+   executable bit, hence the `chmod`. `cargo install espflash --locked` also
+   works if WSL has a Rust toolchain.
+
+3. Flash from the repo, which WSL sees at `/mnt/c/<path>`:
+
+   ```sh
+   ls /dev/ttyACM*                    # expect /dev/ttyACM0
+   cd /mnt/c/Users/Rakii/conversation-recorder
+
+   ~/espflash flash --chip esp32s3 \
+     target/xtensa-esp32s3-espidf/release/conversation-recorder
+   ~/espflash write-bin 0x400000 firmware-assets/srmodels.bin --chip esp32s3
+   ~/espflash write-bin 0x8000 firmware-assets/partition-table.bin --chip esp32s3
+   ```
+
+   If the port gives permission denied: `sudo usermod -aG dialout $USER`, then
+   log out and back in.
+
+4. Hand the port back to Windows when finished:
+
+   ```powershell
+   usbipd detach --busid <id>
+   ```
+
+### Flashing from Windows without espflash
+
+`esptool` is a Python package, so no unsigned executable is involved and Smart
+App Control does not apply. One command writes all four regions, so the ordering
+rule above is unnecessary:
+
+```powershell
+python -m pip install esptool
+
+esptool.py --chip esp32s3 --port COM3 write_flash `
+  0x0      target\xtensa-esp32s3-espidf\release\bootloader.bin `
+  0x8000   firmware-assets\partition-table.bin `
+  0x10000  target\xtensa-esp32s3-espidf\release\conversation-recorder `
+  0x400000 firmware-assets\srmodels.bin
+```
+
+`bootloader.bin` is produced by the build next to the application ELF.
 
 Expected boot and runtime logs:
 
@@ -374,3 +456,5 @@ event.
 - The XVF3800 must run a matching I2S firmware image.
 - A serial monitor or other process holding the USB CDC port must be closed
   before flashing.
+- espflash's Windows binary is unsigned and is blocked by Smart App Control;
+  flash from WSL or use `esptool`.
