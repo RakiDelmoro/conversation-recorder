@@ -97,7 +97,7 @@ dependencies:
   idf:
     source:
       type: idf
-    version: 5.4.0
+    version: 5.4.4
 direct_dependencies:
 - espressif/esp-sr
 manifest_hash: 810f88f4ed2c2de42e4251f6d4c5428edae4d70271b34af6010bd09bbbffa669
