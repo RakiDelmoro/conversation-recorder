@@ -40,8 +40,7 @@ fn main() -> Result<()> {
     let recording = Arc::new(AtomicBool::new(false));
     let audio_ok = Arc::new(AtomicBool::new(false));
     let usb_link = Arc::new(AtomicBool::new(false));
-    let acked = Arc::new(AtomicBool::new(false));
-    let restart = Arc::new(AtomicBool::new(false));
+    let host_ready = Arc::new(AtomicBool::new(false));
     let ring_speech = Arc::new(AtomicBool::new(false));
 
     let mut led = PinDriver::output(pins.gpio21)?;
@@ -50,8 +49,7 @@ fn main() -> Result<()> {
     {
         let shared = shared.clone();
         let link = usb_link.clone();
-        let acked = acked.clone();
-        let restart = restart.clone();
+        let host_ready = host_ready.clone();
         std::thread::Builder::new()
             .name("usb".into())
             .stack_size(16 * 1024)
@@ -62,8 +60,7 @@ fn main() -> Result<()> {
                     pins.gpio20,
                     shared,
                     link,
-                    acked,
-                    restart,
+                    host_ready,
                 ) {
                     error!("USB task ended: {e}");
                 }
@@ -93,8 +90,7 @@ fn main() -> Result<()> {
         let shared = shared.clone();
         let recording = recording.clone();
         let audio_ok = audio_ok.clone();
-        let acked = acked.clone();
-        let restart = restart.clone();
+        let host_ready = host_ready.clone();
         let ring_speech = ring_speech.clone();
         std::thread::Builder::new()
             .name("audio".into())
@@ -108,8 +104,7 @@ fn main() -> Result<()> {
                     shared,
                     recording,
                     audio_ok,
-                    acked,
-                    restart,
+                    host_ready,
                     ring_speech,
                 ) {
                     error!("audio task ended: {e}");

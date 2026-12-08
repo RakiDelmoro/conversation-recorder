@@ -28,6 +28,7 @@ HDR = struct.Struct("<IBBHI")  # magic, version, type, flags, length
 START = struct.Struct("<IIIHHQQ16s")
 END = struct.Struct("<IIB3xI")
 ACK = struct.Struct("<II")
+PING = struct.Struct("<II")  # reserved; payload is ignored by the device
 
 MAGIC = 0x43455243
 MAGIC_BYTES = struct.pack("<I", MAGIC)
@@ -36,14 +37,16 @@ VERSION = 1
 TYPE_START = 1
 TYPE_AUDIO = 2
 TYPE_END = 3
+TYPE_PING = 0x80
 TYPE_ACK = 0x81
 
 MAX_AUDIO_BYTES = 6400
 RETRY_OPEN_SECONDS = 1.0
 
 FINAL_ACK_FLAG = 0x0001
-FINALIZE_IDLE_SECONDS = 300.0
-CLEANUP_INTERVAL_SECONDS = 60.0
+# The device only opens a session while this beacon is fresh, so a receiver
+# that stops pinging closes the gate instead of losing audio into the void.
+PING_INTERVAL_SECONDS = 0.5
 
 log = logging.getLogger("ingest")
 
@@ -97,6 +100,8 @@ class Framer:
             return length == END.size
         if typ == TYPE_ACK:
             return length == ACK.size
+        if typ == TYPE_PING:
+            return length == PING.size
         if typ == TYPE_AUDIO:
             return 0 < length <= MAX_AUDIO_BYTES and length % 2 == 0
         return False
@@ -164,10 +169,11 @@ class IngestServer:
         self.out_dir.mkdir(parents=True, exist_ok=True)
         self.sessions: Dict[Tuple[str, int], Session] = {}
         self._cleanup_task: Optional[asyncio.Task] = None
+        self._writer = None
 
     def start_cleanup(self) -> None:
         if self._cleanup_task is None:
-            self._cleanup_task = asyncio.create_task(self._cleanup_loop())
+            self._cleanup_task = asyncio.create_task(self._ping_loop())
 
     async def stop(self) -> None:
         if self._cleanup_task is not None:
@@ -181,18 +187,23 @@ class IngestServer:
             if not session.finalized:
                 self._finalize(session)
 
-    async def _cleanup_loop(self) -> None:
+    async def _ping_loop(self) -> None:
+        """Announce readiness. A session is only opened while this runs, and
+        an unfinished session stays open across link drops instead of being
+        finalized on a timer, so a resume continues the same WAV."""
         while True:
-            await asyncio.sleep(CLEANUP_INTERVAL_SECONDS)
-            now = time.monotonic()
-            for session in list(self.sessions.values()):
-                if (
-                    not session.finalized
-                    and not session.active
-                    and now - session.last_activity > FINALIZE_IDLE_SECONDS
-                ):
-                    session.last_activity = now
-                    self._finalize(session)
+            await asyncio.sleep(PING_INTERVAL_SECONDS)
+            writer = self._writer
+            if writer is None:
+                continue
+            try:
+                writer.write(
+                    HDR.pack(MAGIC, VERSION, TYPE_PING, 0, PING.size)
+                    + PING.pack(0, 0)
+                )
+                await writer.drain()
+            except (ConnectionError, OSError) as exc:
+                log.debug("ping failed: %s", exc)
 
     def _write_header(self, session: Session) -> None:
         data_bytes = session.received * session.sample_bytes
@@ -252,6 +263,7 @@ class IngestServer:
         log.info("connection from %s", peer)
         current: Optional[Session] = None
         framer = Framer(reader, resync=resync)
+        self._writer = writer
         try:
             while True:
                 try:
@@ -462,6 +474,8 @@ class IngestServer:
             if current is not None and current.active:
                 current.active = False
                 current.last_activity = time.monotonic()
+            if self._writer is writer:
+                self._writer = None
             writer.close()
             try:
                 await writer.wait_closed()

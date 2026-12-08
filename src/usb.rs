@@ -1,6 +1,8 @@
 //! USB CDC transport: streams START/AUDIO/END records over the native USB
 //! port instead of Wi-Fi/TCP. The host acknowledges samples the same way, so
-//! the PSRAM queue keeps identical backpressure semantics.
+//! the PSRAM queue keeps identical backpressure semantics. The host also
+//! announces itself with PING; the recorder opens a session only while that
+//! beacon is fresh, so nothing is recorded without a receiver to take it.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -12,6 +14,7 @@ use esp_idf_hal::gpio::{Gpio19, Gpio20};
 use esp_idf_hal::usb_serial::{UsbSerialConfig, UsbSerialDriver, USB_SERIAL};
 use log::{info, warn};
 
+use crate::config;
 use crate::protocol;
 use crate::queue::SharedQueue;
 
@@ -21,7 +24,9 @@ const TX_BYTES: usize = 8 * 1024;
 const RX_BYTES: usize = 512;
 const WRITE_TIMEOUT_MS: u64 = 200;
 const POLL_MS: u64 = 200;
-const ACK_BUF: usize = 64;
+const ACK_BUF: usize = 128;
+/// Silence from the host before the stream is rewound to the last ACK.
+const NO_ACK_REWIND: Duration = Duration::from_secs(5);
 
 extern "C" {
     /// Routes the VFS console through the driver's TX ring. esp-idf-sys does
@@ -47,8 +52,7 @@ pub fn task(
     d_plus: Gpio20<'static>,
     shared: Arc<SharedQueue>,
     link: Arc<AtomicBool>,
-    acked: Arc<AtomicBool>,
-    restart: Arc<AtomicBool>,
+    host_ready: Arc<AtomicBool>,
 ) -> Result<()> {
     let mut dev = UsbSerialDriver::new(
         usb,
@@ -69,15 +73,11 @@ pub fn task(
     let mut ctx: Option<Ctx> = None;
     let mut retry_at = Instant::now();
     let mut linked = false;
+    let mut last_ping: Option<Instant> = None;
+    let mut ready = false;
 
     loop {
         shared.wait(Duration::from_millis(POLL_MS));
-
-        if restart.swap(false, Ordering::Relaxed) {
-            ctx = None;
-            rx_len = 0;
-            retry_at = Instant::now();
-        }
 
         let connected = dev.is_connected();
         link.store(connected, Ordering::Relaxed);
@@ -105,6 +105,11 @@ pub fn task(
                 c.last_progress = Instant::now();
             }
             rx_len = 0;
+            last_ping = None;
+            if ready {
+                ready = false;
+                host_ready.store(false, Ordering::Relaxed);
+            }
             continue;
         }
 
@@ -112,13 +117,32 @@ pub fn task(
             continue;
         }
 
-        if let Some(c) = ctx.as_mut() {
-            if let Err(e) = drain_acks(&mut dev, &mut rx, &mut rx_len, c, &shared, &acked) {
-                warn!("usb: {e}");
+        // Host records are drained whether or not a session is open: PING is
+        // what tells the recorder a receiver is there to take audio.
+        match drain_host(&mut dev, &mut rx, &mut rx_len, ctx.as_mut(), &shared) {
+            Ok(pinged) => {
+                if pinged {
+                    last_ping = Some(Instant::now());
+                }
             }
-            if c.sent > c.acked
-                && c.last_progress.elapsed() >= Duration::from_secs(2)
-            {
+            Err(e) => warn!("usb: {e}"),
+        }
+
+        let now_ready = last_ping.map_or(false, |t| {
+            t.elapsed() <= Duration::from_millis(config::HOST_READY_TIMEOUT_MS)
+        });
+        if now_ready != ready {
+            ready = now_ready;
+            host_ready.store(ready, Ordering::Relaxed);
+            if ready {
+                info!("usb: receiver ready");
+            } else {
+                info!("usb: receiver gone; gate closed");
+            }
+        }
+
+        if let Some(c) = ctx.as_mut() {
+            if c.sent > c.acked && c.last_progress.elapsed() >= NO_ACK_REWIND {
                 info!(
                     "usb: no ACK for session 0x{:08x}; rewinding to sample {}",
                     c.id, c.acked
@@ -134,7 +158,6 @@ pub fn task(
 
         if ctx.is_none() {
             if let Some(s) = shared.take_start() {
-                acked.store(false, Ordering::Relaxed);
                 ctx = Some(Ctx {
                     id: s.session_id,
                     start_uptime_ms: s.start_uptime_ms,
@@ -233,9 +256,16 @@ pub fn task(
 
         let deadline = Instant::now() + Duration::from_secs(2);
         while !c.end_ack && Instant::now() < deadline {
-            if let Err(err) = drain_acks(&mut dev, &mut rx, &mut rx_len, c, &shared, &acked) {
-                warn!("usb: {err}");
-                break;
+            match drain_host(&mut dev, &mut rx, &mut rx_len, Some(c), &shared) {
+                Ok(pinged) => {
+                    if pinged {
+                        last_ping = Some(Instant::now());
+                    }
+                }
+                Err(err) => {
+                    warn!("usb: {err}");
+                    break;
+                }
             }
             if !c.end_ack {
                 FreeRtos::delay_ms(20);
@@ -279,14 +309,16 @@ fn write_all(dev: &mut UsbSerialDriver<'_>, mut buf: &[u8], timeout: TickType_t)
     Ok(())
 }
 
-fn drain_acks(
+/// Reads whatever the host sent. Returns whether a PING was seen. ACKs are
+/// applied only to the session they name; PINGs are session-independent.
+fn drain_host(
     dev: &mut UsbSerialDriver<'_>,
     rx: &mut [u8],
     rx_len: &mut usize,
-    c: &mut Ctx,
+    mut ctx: Option<&mut Ctx>,
     shared: &SharedQueue,
-    acked: &AtomicBool,
-) -> Result<()> {
+) -> Result<bool> {
+    let mut pinged = false;
     loop {
         let mut read_any = false;
         while *rx_len < rx.len() {
@@ -299,24 +331,26 @@ fn drain_acks(
         }
 
         while *rx_len >= protocol::HDR_LEN {
-            match protocol::take_ack(rx, rx_len) {
-                Ok(Some(ack)) => {
-                    if ack.session_id == c.id {
-                        let before = c.acked;
-                        c.acked = c.acked.max(ack.acked_samples);
-                        if c.acked > before {
-                            c.last_progress = Instant::now();
-                        }
-                        shared.ack(c.id, c.acked);
-                        if ack.final_ack {
-                            c.end_ack = true;
-                            acked.store(true, Ordering::Relaxed);
+            match protocol::take_host(rx, rx_len) {
+                Ok(Some(protocol::HostRecord::Ping)) => pinged = true,
+                Ok(Some(protocol::HostRecord::Ack(ack))) => {
+                    if let Some(c) = ctx.as_mut() {
+                        if ack.session_id == c.id {
+                            let before = c.acked;
+                            c.acked = c.acked.max(ack.acked_samples);
+                            if c.acked > before {
+                                c.last_progress = Instant::now();
+                            }
+                            shared.ack(c.id, c.acked);
+                            if ack.final_ack {
+                                c.end_ack = true;
+                            }
                         }
                     }
                 }
                 Ok(None) => break,
                 Err(e) => {
-                    warn!("usb: discarding {} ACK bytes: {e}", *rx_len);
+                    warn!("usb: discarding {} host bytes: {e}", *rx_len);
                     *rx_len = 0;
                     break;
                 }
@@ -324,7 +358,7 @@ fn drain_acks(
         }
 
         if !read_any {
-            return Ok(());
+            return Ok(pinged);
         }
     }
 }

@@ -106,8 +106,7 @@ pub fn task(
     shared: Arc<SharedQueue>,
     recording: Arc<AtomicBool>,
     audio_ok: Arc<AtomicBool>,
-    acked: Arc<AtomicBool>,
-    restart: Arc<AtomicBool>,
+    host_ready: Arc<AtomicBool>,
     ring_speech: Arc<AtomicBool>,
 ) -> Result<()> {
     let mut vadnet = match VadNet::new() {
@@ -146,7 +145,7 @@ pub fn task(
     i2s.rx_enable()?;
     audio_ok.store(true, Ordering::Relaxed);
 
-    let mut recorder = Recorder::new(recording, acked, restart, ring_speech)?;
+    let mut recorder = Recorder::new(recording, host_ready, ring_speech)?;
 
     let mut raw = vec![0u8; (config::I2S_RATE as usize / 50) * frame_bytes];
     let mut mono = [0i16; 960];

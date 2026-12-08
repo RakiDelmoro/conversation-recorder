@@ -105,18 +105,20 @@ class SerialTests(unittest.IsolatedAsyncioTestCase):
         os.write(self.master, text)
 
     async def read_ack(self):
-        raw = await asyncio.to_thread(
-            _read_exact_fd, self.master, srv.HDR.size + srv.ACK.size
-        )
-        magic, version, typ, flags, length = srv.HDR.unpack(raw[: srv.HDR.size])
-        assert (magic, version, typ, length) == (
-            srv.MAGIC,
-            srv.VERSION,
-            srv.TYPE_ACK,
-            srv.ACK.size,
-        )
-        session_id, acked = srv.ACK.unpack(raw[srv.HDR.size :])
-        return session_id, acked, flags
+        # The readiness beacon shares the port, so skip any PING that arrives
+        # between a record and its ACK.
+        while True:
+            raw = await asyncio.to_thread(
+                _read_exact_fd, self.master, srv.HDR.size
+            )
+            magic, version, typ, flags, length = srv.HDR.unpack(raw)
+            assert (magic, version) == (srv.MAGIC, srv.VERSION)
+            payload = await asyncio.to_thread(_read_exact_fd, self.master, length)
+            if typ == srv.TYPE_PING:
+                continue
+            assert (typ, length) == (srv.TYPE_ACK, srv.ACK.size)
+            session_id, acked = srv.ACK.unpack(payload)
+            return session_id, acked, flags
 
     def start_payload(self, session_id: int, first: int = 0) -> bytes:
         return srv.START.pack(
@@ -196,6 +198,69 @@ class SerialTests(unittest.IsolatedAsyncioTestCase):
             )
 
         await self.close_link()
+        await self.open_link()
+
+        self.send(srv.TYPE_START, self.start_payload(sid, first=8000))
+        self.assertEqual(await self.read_ack(), (sid, 8000, 0))
+        for offset in range(8000 * 2, len(pcm), 3200):
+            chunk = pcm[offset : offset + 3200]
+            self.send(srv.TYPE_AUDIO, chunk)
+            self.assertEqual(
+                await self.read_ack(), (sid, (offset + len(chunk)) // 2, 0)
+            )
+        self.send(srv.TYPE_END, srv.END.pack(sid, 16000, 0, 0))
+        self.assertEqual(await self.read_ack(), (sid, 16000, srv.FINAL_ACK_FLAG))
+
+        files = list(self.out.glob("*.wav"))
+        self.assertEqual(len(files), 1)
+        with wave.open(str(files[0]), "rb") as wf:
+            self.assertEqual(wf.getnframes(), 16000)
+            self.assertEqual(wf.readframes(16000), pcm)
+
+    async def read_ping(self, timeout: float = 3.0):
+        """Read host records until a PING arrives."""
+        while True:
+            raw = await asyncio.to_thread(
+                _read_exact_fd, self.master, srv.HDR.size, timeout
+            )
+            magic, version, typ, flags, length = srv.HDR.unpack(raw)
+            self.assertEqual((magic, version), (srv.MAGIC, srv.VERSION))
+            await asyncio.to_thread(_read_exact_fd, self.master, length, timeout)
+            if typ == srv.TYPE_PING:
+                self.assertEqual(length, srv.PING.size)
+                return typ
+
+    async def test_ping_beacon_is_sent(self):
+        # The device opens a session only while this beacon is fresh.
+        self.assertEqual(await self.read_ping(), srv.TYPE_PING)
+
+    async def test_ping_stops_when_link_is_closed(self):
+        await self.read_ping()
+        await self.close_link()
+        with self.assertRaises((TimeoutError, OSError)):
+            await asyncio.to_thread(
+                _read_exact_fd, self.master, srv.HDR.size, 0.3
+            )
+
+    async def test_unfinished_session_survives_long_idle(self):
+        # A link outage must not finalize the WAV: the device resumes into the
+        # same file after reattaching, however long the outage lasted.
+        sid = 0x51A5
+        pcm = pcm_440(16000)
+        self.send(srv.TYPE_START, self.start_payload(sid))
+        self.assertEqual(await self.read_ack(), (sid, 0, 0))
+        for offset in range(0, 8000 * 2, 3200):
+            chunk = pcm[offset : offset + 3200]
+            self.send(srv.TYPE_AUDIO, chunk)
+            self.assertEqual(
+                await self.read_ack(), (sid, (offset + len(chunk)) // 2, 0)
+            )
+
+        await self.close_link()
+        session = self.server.sessions[(b"TESTDEVICE".decode(), sid)]
+        session.last_activity -= 3600.0
+        await asyncio.sleep(0.1)
+        self.assertFalse(session.finalized)
         await self.open_link()
 
         self.send(srv.TYPE_START, self.start_payload(sid, first=8000))

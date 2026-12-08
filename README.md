@@ -1,13 +1,16 @@
 # Conversation Recorder Firmware
 
 Firmware for an XIAO ESP32-S3 Plus mounted on a Seeed reSpeaker XVF3800
-four-microphone array. The device performs always-on capture, gates speech with
-ESP-SR VADNet on the ESP32-S3, segments utterances, buffers unacknowledged
-audio in PSRAM, and streams framed 16 kHz mono PCM over the native USB CDC
-port.
+four-microphone array. The device is a bridge: it captures always on, uses
+ESP-SR VADNet on the ESP32-S3 only to decide when a conversation starts, and
+from that moment streams every sample as framed 16 kHz mono PCM over the
+native USB CDC port, without gaps, until a minute of silence ends it.
 
-Speech detection, segmentation, and buffering run entirely on the device. The
-only transport is USB; there is no Wi-Fi, TCP, or discovery path.
+A session opens only when VADNet reports human speech **and** a receiver is
+announcing itself with `PING`. While a session is open nothing is analysed,
+filtered, or dropped: pauses, breaths, and room tone are all recorded. Speech
+detection, buffering, and backpressure run on the device. The only transport
+is USB; there is no Wi-Fi, TCP, or discovery path.
 
 ## Architecture
 
@@ -29,8 +32,8 @@ Data path:
 2. The audio task extracts the ASR-routed channel, converts to 16-bit mono,
    filters, and resamples the measured input rate to 16 kHz.
 3. ESP-SR VADNet classifies the 16 kHz mono stream.
-4. The recorder applies pre-roll, speech-duration, holdback, and segment-cap
-   rules, then queues `START`/`AUDIO`/`END` records.
+4. The recorder opens a session on speech with a receiver present, flushes the
+   pre-roll, and queues every block until a minute of silence closes it.
 5. The USB transport drains the queue over the native USB port. Slots are
    released only after the USB side acknowledges them.
 
@@ -40,10 +43,10 @@ Data path:
 |---|---|
 | `src/main.rs` | Peripheral setup, thread wiring, status loop |
 | `src/audio.rs` | I2S capture, channel extraction, measured-rate resampling to 16 kHz |
-| `src/recorder.rs` | Segmentation state machine, pre-roll, queue producer |
+| `src/recorder.rs` | Speech gate, pre-roll, gapless queue producer |
 | `src/queue.rs` | Fixed-slot PSRAM ring with acknowledgement-driven reclamation |
-| `src/usb.rs` | USB CDC transport, ACK handling, resume |
-| `src/protocol.rs` | Record encoding/decoding and ACK parser |
+| `src/usb.rs` | USB CDC transport, ACK and PING handling, resume |
+| `src/protocol.rs` | Record encoding/decoding, ACK and PING parser |
 | `src/xvf3800.rs` | I2C firmware probe, ASR routing, LED ring |
 | `src/vadnet.rs` | Rust wrapper for the ESP-SR VADNet bridge |
 | `src/config.rs` | Build-time configuration |
@@ -125,18 +128,12 @@ All build-time settings live in `src/config.rs`.
 | `I2S_SLAVE` | `true` | XVF3800 drives BCLK/WS |
 | `I2S_BITS` | `32` | Slot width: 16 for v1.0.5 master, 32 for v1.0.9 |
 | `I2S_CHANNEL` | `0` | Routed ASR lane; use `1` for the default right ASR lane |
-| `MIN_SPEECH_MS` | `600` | Speech required in the rolling 2 s window |
-| `PRE_ROLL_MS` | `3_000` | Audio retained before trigger |
-| `HOLDBACK_MS` | `1_500` | Trailing audio queued after speech |
-| `SPEECH_RESUME_MS` | `300` | Speech required to reset the silence timer |
-| `SPEECH_ZCR_MIN` | `0.05` | Minimum smoothed ZCR for VADNet speech |
-| `SPEECH_ZCR_WINDOW_MS` | `200` | ZCR smoothing window |
-| `SILENCE_TIMEOUT_MS` | `60_000` | Session ends after this much silence |
+| `MIN_SPEECH_MS` | `300` | VADNet speech required before the gate opens |
+| `PRE_ROLL_MS` | `5_000` | Audio retained before the gate and flushed first |
+| `SILENCE_TIMEOUT_MS` | `60_000` | Session ends after this much continuous non-speech |
+| `HOST_READY_TIMEOUT_MS` | `2_000` | A receiver must have pinged this recently |
 | `RING_SPEECH_HOLD_MS` | `400` | Keep the blue DoA ring this long after speech stops |
 | `QUEUE_BYTES` | `4 MB` | Unacknowledged audio buffer |
-| `ONE_SHOT` | `false` | One-shot capture mode; disables VAD segmentation |
-| `ONE_SHOT_MS` | `60_000` | One-shot capture duration |
-| `LOG_ONLY` | `false` | Log candidates but do not queue or send audio |
 
 ## Flash
 
@@ -299,17 +296,12 @@ XVF3800 I2C address: `0x2C`.
   exits with an error instead of falling back to XVF or energy heuristics.
 - VADNet runs in mode 2 with a 250 ms minimum speech duration, a 0.5 detection
   threshold, and a -45 dBFS energy threshold.
-- A low-frequency guard follows VADNet. It computes a 200 ms smoothed
-  zero-crossing rate and rejects VADNet speech below `0.05`. This drops
-  low-frequency rumble without imposing an amplitude floor, so quiet speech
-  with normal speech ZCR still passes.
-- A segment is committed after 600 ms of VADNet speech in a rolling 2 s window.
-  Short gaps do not reset the window, so normal speech with plosives and pauses
-  still triggers.
-- The 3 s pre-roll is the candidate buffer: it captures audio before the
-  commit point, so the first word is not lost.
-- Before queuing, the candidate is checked for active duration and envelope
-  peaks. A clap or short transient is rejected on-device and never sent.
+- VADNet is used only to open and close a session. Inside an open session its
+  verdict does not touch the audio: there is no zero-crossing guard, no energy
+  floor, and no transient rejection, because each of those dropped speech.
+- The gate opens after `MIN_SPEECH_MS` (300 ms) of continuous VADNet speech
+  while a receiver is ready, then flushes the 5 s pre-roll, so the first word
+  is not lost to the detector's latency.
 - VADNet distinguishes speech from noise. It does not identify speakers and
   does not reject music, TV, or other non-target voices that it classifies as
   speech.
@@ -318,17 +310,16 @@ XVF3800 I2C address: `0x2C`.
 
 | Event | Behavior |
 |---|---|
-| 600 ms speech in a 2 s window | Commit session; flush 3 s pre-roll |
-| Speech stops | Queue 1.5 s holdback |
-| 60 s of silence | End session (`reason 0`) |
-| Pause < 60 s | Same session |
-| Pause > 60 s | Next speech starts a new session |
+| 300 ms VADNet speech and receiver ready | Open session; flush 5 s pre-roll |
+| Any block while open | Queued and sent, speech or not |
+| Pause < 60 s | Same session, no gap |
+| 60 s of continuous non-speech | End session (`reason 0`) |
 | Queue overflow | End session (`reason 1`) |
 
 One meeting is one session: one `START`, one `END`, one file. There is no
-duration cap. Audio stops being queued 1.5 s after speech ends, so the 60 s
-wait costs no bandwidth or queue space. Sample offsets are `u32` at 16 kHz,
-which wraps after about 74 h.
+duration cap and no holdback: audio is queued for the whole session, so the
+closing minute of silence is recorded in full and occupies about 1.9 MB of the
+4 MB queue. Sample offsets are `u32` at 16 kHz, which wraps after about 74 h.
 
 ### Queue and backpressure
 
@@ -337,8 +328,9 @@ which wraps after about 74 h.
 - Audio is produced at 32 KB/s (16 kHz × 2 bytes).
 - The USB transport sends continuously; slots are freed only after an ACK.
 - An unresponsive USB reader accumulates approximately 128 s of audio. At full
-  capacity the current segment ends with `reason 1`; new segments cannot start
-  until ACKs free space.
+  capacity the session ends with `reason 1`, which always fits because
+  `push_audio` keeps one slot free; the next speech with a receiver present
+  opens a new session once ACKs free space.
 - The queue is volatile. Power loss discards unacknowledged audio. There is no
   SD card or flash spool.
 
@@ -368,11 +360,11 @@ color and a blue direction color. Only the LEDs for the current sound direction
 light. This is the XVF's internal DoA rendering; the ESP32 does not read the
 angle. After `RING_SPEECH_HOLD_MS` (400 ms) without speech, the ring turns off
 and stays off through the 60 s silence timeout until `END`. The XIAO LED remains
-on during that hold. Rejected candidates do not light the ring.
+on during that hold. The ring never lights without an open session.
 
-The ring reaches blue about 0.6–0.7 s after speech onset: the commit needs
-`MIN_SPEECH_MS` (600 ms), plus an audio block and the XVF task's 50 ms poll.
-Utterances shorter than that window never open a segment.
+The ring reaches blue about 0.35–0.45 s after speech onset: the gate needs
+`MIN_SPEECH_MS` (300 ms), plus an audio block and the XVF task's 50 ms poll.
+Utterances shorter than that window never open a session.
 
 ## USB output
 
@@ -385,6 +377,9 @@ past log text.
 - `END` closes the segment with a reason code.
 - The reader ACKs received sample counts; the device frees queued slots only
   after the ACK.
+- The reader sends `PING` every 500 ms. The device keeps the gate closed until
+  it has seen a `PING` within `HOST_READY_TIMEOUT_MS`, so nothing is recorded
+  without a receiver to take it.
 - Each record is written in one short write into an 8 KB TX ring, so a console
   line cannot split an audio record.
 - If the link drops, the device rewinds to the last ACK. On reconnect it resends
@@ -407,6 +402,7 @@ u32 payload length
 | `START` | `1` | `u32 session_id`, `u32 first_sample`, `u32 sample_rate`, `u16 channels`, `u16 bits`, `u64 start_unix_ms`, `u64 device_uptime_ms`, `u8 device_id[16]` |
 | `AUDIO` | `2` | Raw s16le PCM |
 | `END` | `3` | `u32 session_id`, `u32 total_samples`, `u8 reason`, `u8 reserved[3]`, `u32 crc32` |
+| `PING` | `0x80` | Host to device; `u32 reserved[2]`, ignored. Readiness beacon |
 | `ACK` | `0x81` | `u32 session_id`, `u32 acked_samples` |
 
 `END.reason`: `0` silence timeout, `1` queue overflow. `2` is reserved and no
@@ -414,10 +410,14 @@ longer emitted; the segment cap was removed.
 `END.crc32` is currently `0` (not provided). ACK header flag bit 0 marks the
 final ACK sent after `END`.
 
+Firmware and receiver are updated together: a receiver that does not send
+`PING` never opens a session.
+
 ## Failure modes
 
 | Failure | Behavior |
 |---|---|
+| No receiver pinging | Gate stays closed; nothing is queued or sent |
 | USB detached | No records leave the device; PSRAM fills; LED slow-blinks |
 | USB link drop | Device rewinds to the last ACK and resumes from that offset |
 | Device power loss | Unacknowledged PSRAM audio is lost |
@@ -443,9 +443,10 @@ and returns a speech/non-speech verdict per chunk.
 VADNet is a speech/non-speech classifier. It rejects most steady noise, cat/dog
 sounds, and instrumental music, but it is not a human-voice or source
 classifier. TV, podcasts, other people, and songs with vocals pass as speech.
-The bridge logs every `VAD speech` / `VAD silence` transition, and the recorder
-logs when the ZCR guard rejects an otherwise speech-labelled low-frequency
-event.
+The bridge logs every `VAD speech` / `VAD silence` transition. A false negative
+costs at most one session boundary: the session closes after 60 s of silence and
+the next detected speech opens a new one with its own 5 s pre-roll, so nothing
+is cut inside an utterance.
 
 ## Known limitations
 
