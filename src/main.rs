@@ -23,6 +23,9 @@ use log::{error, info};
 use crate::queue::SharedQueue;
 
 const LED_BACKLOG_BYTES: usize = 262_144;
+/// Status LED sample period. Kept at or below every pattern's on-time so a
+/// pulse can never fall between two samples of the loop.
+const LED_TICK_MS: u64 = 10;
 
 fn main() -> Result<()> {
     esp_idf_svc::sys::link_patches();
@@ -116,16 +119,21 @@ fn main() -> Result<()> {
 
     loop {
         let connected = usb_link.load(Ordering::Relaxed);
+        let ready = host_ready.load(Ordering::Relaxed);
         let backlog = shared.bytes();
         let is_recording = recording.load(Ordering::Relaxed);
+        // Every pattern has on_ms >= LED_TICK_MS, so no pulse can fall between
+        // two samples of the loop.
         let (on_ms, period_ms) = if !audio_ok.load(Ordering::Relaxed) || !connected {
             (100u64, 200u64)
         } else if backlog > LED_BACKLOG_BYTES {
             (500, 1_000)
         } else if is_recording {
-            (1, 1)
+            (LED_TICK_MS, LED_TICK_MS)
+        } else if !ready {
+            (100, 1_000)
         } else {
-            (20, 2_000)
+            (50, 2_000)
         };
         let t_ms = (unsafe { esp_idf_svc::sys::esp_timer_get_time() } / 1000) as u64;
         if t_ms % period_ms < on_ms {
@@ -145,6 +153,6 @@ fn main() -> Result<()> {
             last_stats = Instant::now();
         }
 
-        FreeRtos::delay_ms(200);
+        FreeRtos::delay_ms(LED_TICK_MS as u32);
     }
 }

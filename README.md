@@ -146,11 +146,14 @@ written **after** the app. Running the three commands in this order is the whole
 procedure:
 
 ```sh
-espflash flash --chip esp32s3 \
+espflash flash --port /dev/ttyACM0 --chip esp32s3 \
   target/xtensa-esp32s3-espidf/release/conversation-recorder
-espflash write-bin 0x400000 firmware-assets/srmodels.bin --chip esp32s3
-espflash write-bin 0x8000 firmware-assets/partition-table.bin --chip esp32s3
+espflash write-bin 0x400000 firmware-assets/srmodels.bin --port /dev/ttyACM0 --chip esp32s3
+espflash write-bin 0x8000 firmware-assets/partition-table.bin --port /dev/ttyACM0 --chip esp32s3
 ```
+
+Connection options (`--port`, `--chip`, `--baud`) belong to the subcommand, so
+they go after `flash` / `write-bin` / `monitor`; before it they are rejected.
 
 Add `--monitor` to the first command to see the boot log; the two `write-bin`
 commands must not hold the port. Only the app region changes between firmware
@@ -202,10 +205,10 @@ blocked this file". Smart App Control has no per-application override, and
    ls /dev/ttyACM*                    # expect /dev/ttyACM0
    cd /mnt/c/Users/Rakii/conversation-recorder
 
-   ~/espflash flash --chip esp32s3 \
+   ~/espflash flash --port /dev/ttyACM0 --chip esp32s3 \
      target/xtensa-esp32s3-espidf/release/conversation-recorder
-   ~/espflash write-bin 0x400000 firmware-assets/srmodels.bin --chip esp32s3
-   ~/espflash write-bin 0x8000 firmware-assets/partition-table.bin --chip esp32s3
+   ~/espflash write-bin 0x400000 firmware-assets/srmodels.bin --port /dev/ttyACM0 --chip esp32s3
+   ~/espflash write-bin 0x8000 firmware-assets/partition-table.bin --port /dev/ttyACM0 --chip esp32s3
    ```
 
    If the port gives permission denied: `sudo usermod -aG dialout $USER`, then
@@ -343,7 +346,12 @@ The XIAO status LED uses GPIO21, active low.
 | Audio not ready or USB detached | 100 ms on / 200 ms period |
 | Backlog > 256 KB | 500 ms on / 1000 ms period |
 | Recording | Solid on |
-| Idle | 20 ms on / 2000 ms period |
+| Idle, no receiver pinging | 100 ms on / 1000 ms period |
+| Idle, receiver ready | 50 ms on / 2000 ms period |
+
+The loop samples every 10 ms, at or below every pattern's on-time, so no pulse
+is skipped. The two idle rows matter when the gate is closed: a dark LED no
+longer has to be read as "hung".
 
 The XIAO LED follows the open/closed session, not instantaneous speech. It
 stays solid through the 60 s silence wait and turns off when `END` is queued.
